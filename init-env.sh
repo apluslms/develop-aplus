@@ -12,7 +12,7 @@ if ! [ -d ".venv" ]; then
     python3 -m venv .venv
     source .venv/bin/activate
     python3 -m pip install "setuptools<81" pyyaml -r a-plus/requirements.txt -r a-plus/requirements_testing.txt
-    playwright install
+    playwright install chromium
 else
     # Activate virtual environment if it exists already
     source ".venv/bin/activate"
