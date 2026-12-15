@@ -1,5 +1,6 @@
 import os
 import random
+import signal
 import sys
 from threading import Thread, Lock
 import time
@@ -24,6 +25,15 @@ total_tasks_done = {
 }
 tasks_lock = Lock()
 print_lock = Lock()
+errors = []
+error_lock = Lock()
+request_threads = []
+request_threads_lock = Lock()
+
+
+def handle_interrupt(signum, frame):
+    print("\nSubmission generation interrupted.")
+    sys.exit(130)
 
 
 def spinning_cursor():
@@ -69,15 +79,53 @@ def print_status(total_tasks_done, user, group, request_type):
         print("\033[7A", end='') # Move the cursor up by 7 lines
 
 
+def record_error(message):
+    with error_lock:
+        errors.append(message)
+    # Print immediately; otherwise failures are invisible until the very end
+    print(f"\n\033[KERROR: {message}")
+
+
+def _response_error(res):
+    try:
+        detail = res.json()
+    except ValueError:
+        detail = res.text
+    return str(detail)[:300]
+
+
+def check_response(res, what):
+    """Raise a readable error for the requests that must succeed to run at all"""
+    if not 200 <= res.status_code < 300:
+        raise Exception(
+            f"Failed to fetch {what} from {res.url}: "
+            f"HTTP {res.status_code}: {_response_error(res)}\n"
+            "Check that the API tokens (or username and password) are valid."
+        )
+
+
 def send_request(method, url, session, **kwargs):
-    if method == 'GET':
-        res = session.get(url)
-    elif method == 'POST':
-        session.post(url, **kwargs)
+    try:
+        if method == 'GET':
+            res = session.get(url)
+        elif method == 'POST':
+            res = session.post(url, **kwargs)
+        else:
+            raise Exception(f"Unknown method: {method}")
+    except Exception as exc: # pylint: disable=broad-except
+        record_error(f"{method} {url} failed: {exc}")
+        return
+    # Requests are fired from threads without waiting for the response, so the
+    # only way to notice failures is to check the status code here.
+    if not 200 <= res.status_code < 300:
+        record_error(f"{method} {url} returned {res.status_code}: {_response_error(res)}")
 
 
 def fire_and_forget(method, url, session, **kwargs):
-    Thread(target=send_request, args=(method, url, session), kwargs=kwargs).start()
+    thread = Thread(target=send_request, args=(method, url, session), kwargs=kwargs, daemon=True)
+    with request_threads_lock:
+        request_threads.append(thread)
+    thread.start()
 
 
 def submit(host_url, uri, session, group, exercise_id, file_dirs):
@@ -142,6 +190,11 @@ def time_requests(
     if group in ['submit', 'questionnaire']:
         for uri in batch['uris']:
             exercise_ids[uri] = get_exercise_id(exercise_post_urls_and_ids, uri)
+            if exercise_ids[uri] is None:
+                record_error(
+                    f"No exercise found for uri '{uri}' in course {course_id}; "
+                    "check the uri against the exercise urls in the API"
+                )
 
     mean = batch['interval_milliseconds']
     sigma = batch['interval_std_deviation']
@@ -162,7 +215,13 @@ def time_requests(
             print_status(total_tasks_done, user, group, request_type)
             file_dirs = batch['uris'][uri] if group == 'submit' else None
             exercise_id = exercise_ids[uri]
-            submit(host_url, uri, session, group, exercise_id, file_dirs)
+            if exercise_id is None:
+                record_error(f"Skipping '{uri}': no matching exercise in the course")
+            else:
+                try:
+                    submit(host_url, uri, session, group, exercise_id, file_dirs)
+                except Exception as exc: # pylint: disable=broad-except
+                    record_error(f"Could not submit to '{uri}': {exc}")
         else:
             raise Exception(f"Unknown group: {group}")
         batch_tasks_done += 1
@@ -178,6 +237,8 @@ def time_requests(
             break
         time.sleep(delay_adjusted)
 
+
+signal.signal(signal.SIGINT, handle_interrupt)
 
 with requests.Session() as session:
     api_tokens = sys.argv[1:]
@@ -245,6 +306,7 @@ with requests.Session() as session:
         f"api/v2/courses/{course_id}/",
     )
     response = session.get(course_details_api_url)
+    check_response(response, f"course {course_id} details")
     course_details_dict = response.json()
 
     print("Fetching all exercises...")
@@ -253,7 +315,13 @@ with requests.Session() as session:
         f"api/v2/courses/{course_id}/exercises/",
     )
     response = session.get(course_exercises_api_url)
+    check_response(response, f"course {course_id} exercise list")
     exercises_dict = response.json()
+    if 'results' not in exercises_dict:
+        raise Exception(
+            f"Unexpected exercise list response from {course_exercises_api_url}: "
+            f"{_response_error(response)}"
+        )
 
     print("Fetching all exercise post URLs and IDs...")
     total_count = len(exercises_dict['results'])
@@ -283,6 +351,7 @@ with requests.Session() as session:
             for batch in config['groups'][group]:
                 if duration or batch.get('count_per_user'):
                     thread = Thread(
+                        daemon=True,
                         target=time_requests,
                         args=(
                             host_url,
@@ -317,6 +386,7 @@ with requests.Session() as session:
                     for batch in config['groups'][group]:
                         if duration or batch.get('count_per_user'):
                             thread = Thread(
+                                daemon=True,
                                 target=time_requests,
                                 args=(
                                     host_url,
@@ -335,5 +405,16 @@ with requests.Session() as session:
                             thread.start()
     for thread in threads:
         thread.join()
+    with request_threads_lock:
+        pending_request_threads = list(request_threads)
+    for thread in pending_request_threads:
+        thread.join()
     print("\033[7B", end='') # Move the cursor down by 7 lines
+    if errors:
+        print(f"\n{len(errors)} request(s) failed:")
+        for message in errors[:20]:
+            print(f"  {message}")
+        if len(errors) > 20:
+            print(f"  ... and {len(errors) - 20} more")
+        sys.exit(1)
     print("All tasks done!")
